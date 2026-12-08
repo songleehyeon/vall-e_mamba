@@ -1,8 +1,7 @@
 import math
 from functools import partial
 from typing import Literal, overload
-from mamba_ssm import Mamba
-from mamba_ssm import Mamba2
+
 import torch
 import torch.nn.functional as F
 from einops import rearrange
@@ -90,48 +89,48 @@ class SinusodialEmbedding(nn.Module):
         return x
 
 
-# class Attention(nn.Module):
-#     def __init__(self, d_model, n_heads, casual):
-#         super().__init__()
-#         assert d_model % n_heads == 0
-#         dim_head = d_model // n_heads
-#         self.casual = casual
-#         self.n_heads = n_heads
-#         self.scale = dim_head**-0.5
-#         self.to_qkv = nn.Linear(d_model, d_model * 3, bias=False)
-#         self.to_out = nn.Linear(d_model, d_model)
+class Attention(nn.Module):
+    def __init__(self, d_model, n_heads, casual):
+        super().__init__()
+        assert d_model % n_heads == 0
+        dim_head = d_model // n_heads
+        self.casual = casual
+        self.n_heads = n_heads
+        self.scale = dim_head**-0.5
+        self.to_qkv = nn.Linear(d_model, d_model * 3, bias=False)
+        self.to_out = nn.Linear(d_model, d_model)
 
-#     def forward(self, x, m):
-#         """
-#         Args:
-#             x: (b t c)
-#             m: (b t c), 1 is data, 0 is padding
-#         Returns:
-#             x: (b t c)
-#         """
-#         h = self.n_heads
+    def forward(self, x, m):
+        """
+        Args:
+            x: (b t c)
+            m: (b t c), 1 is data, 0 is padding
+        Returns:
+            x: (b t c)
+        """
+        h = self.n_heads
 
-#         q, k, v = self.to_qkv(x).chunk(3, dim=-1)
-#         q, k, v = map(lambda t: rearrange(t, "b t (h d) -> b t h d", h=h), (q, k, v))
+        q, k, v = self.to_qkv(x).chunk(3, dim=-1)
+        q, k, v = map(lambda t: rearrange(t, "b t (h d) -> b t h d", h=h), (q, k, v))
 
-#         e = einsum("b i h d, b j h d -> b i j h", q, k)
-#         e = e * self.scale
+        e = einsum("b i h d, b j h d -> b i j h", q, k)
+        e = e * self.scale
 
-#         kpm = m.unsqueeze(1) * m.unsqueeze(2)  # b i j 1
+        kpm = m.unsqueeze(1) * m.unsqueeze(2)  # b i j 1
 
-#         if self.casual:
-#             kpm = kpm.squeeze(-1).tril().unsqueeze(-1)  # b i j 1
+        if self.casual:
+            kpm = kpm.squeeze(-1).tril().unsqueeze(-1)  # b i j 1
 
-#         e = e.masked_fill(kpm == 0, -torch.finfo(e.dtype).max)
-#         a = e.softmax(dim=2)  # Normalize on j, i.e. key
+        e = e.masked_fill(kpm == 0, -torch.finfo(e.dtype).max)
+        a = e.softmax(dim=2)  # Normalize on j, i.e. key
 
-#         o = einsum("b i j h, b j h d -> b i h d", a, v)
-#         o = o.flatten(-2)
-#         o = self.to_out(o)  # b t c
+        o = einsum("b i j h, b j h d -> b i h d", a, v)
+        o = o.flatten(-2)
+        o = self.to_out(o)  # b t c
 
-#         o = o * m
+        o = o * m
 
-#         return o
+        return o
 
 
 class AdaLN(nn.Module):
@@ -168,10 +167,17 @@ class PrenormResidual(nn.Module):
         requires_mask=False,
         norm_type="ln",
         n_levels: int | None = None,
+        skip_from_normed: bool = False,
     ):
         super().__init__()
         self.block = block
         self.requires_mask = requires_mask
+        # If True, the skip connection starts *after* the norm, i.e.
+        #   y = n + f(n),  n = norm(x) * m
+        # instead of the standard pre-norm residual y = x + f(norm(x) * m).
+        # The Mamba runs reported in the README were trained this way, so it
+        # is kept as an option to make those runs reproducible.
+        self.skip_from_normed = skip_from_normed
         self.norm_type = norm_type
         if norm_type == "ln":
             self.norm = nn.LayerNorm(d_model)
@@ -190,29 +196,68 @@ class PrenormResidual(nn.Module):
             l: level to use, required only for AdaLN
         """
         nopts = {"l": l} if self.norm_type == "adaln" else {}
-        # bopts = {"m": m} if self.requires_mask else {}
-        # x = x + self.dropout(self.block(self.norm(x, **nopts) * m, **bopts))
-        m = m if self.requires_mask else 1
-        x = self.norm(x, **nopts) * m
-        x = x + self.dropout(self.block(x))
+        bopts = {"m": m} if self.requires_mask else {}
+        h = self.norm(x, **nopts) * m
+        skip = h if self.skip_from_normed else x
+        x = skip + self.dropout(self.block(h, **bopts))
         return x * m
 
 
-class Block(nn.Sequential):
-    def __init__(self, d_model, n_heads, p_dropout, casual, norm_type, n_levels):
+class MambaMixer(nn.Module):
+    """Mamba (selective state-space) block used as a drop-in replacement of
+    self-attention. Mamba is causal by construction and takes no mask; since
+    padding is always trailing, valid positions never see padded ones."""
+
+    def __init__(self, d_model, d_state=16, d_conv=4, expand=1):
         super().__init__()
-        self.mamba = PrenormResidual(
-            Mamba(d_model=d_model, # Model dimension d_model
-                  d_state=16,  # SSM state expansion factor
-                  d_conv=4,    # Local convolution width
-                  expand=1,    # Block expansion factor
-            ).to("cuda"),
+        # Imported lazily so that the Transformer baseline runs without mamba-ssm.
+        from mamba_ssm import Mamba
+
+        self.mamba = Mamba(
             d_model=d_model,
-            p_dropout=p_dropout,
-            requires_mask=True,
-            norm_type=norm_type,
-            n_levels=n_levels,
+            d_state=d_state,  # SSM state dimension
+            d_conv=d_conv,  # local convolution width
+            expand=expand,  # block expansion factor
         )
+
+    def forward(self, x):
+        return self.mamba(x)
+
+
+class Block(nn.Sequential):
+    def __init__(
+        self,
+        d_model,
+        n_heads,
+        p_dropout,
+        casual,
+        norm_type,
+        n_levels,
+        backbone: Literal["transformer", "mamba"] = "transformer",
+        mamba_kwargs: dict | None = None,
+        mamba_legacy_residual: bool = True,
+    ):
+        super().__init__()
+        if backbone == "transformer":
+            self.mixer = PrenormResidual(
+                Attention(d_model, n_heads, casual),
+                d_model=d_model,
+                p_dropout=p_dropout,
+                requires_mask=True,
+                norm_type=norm_type,
+                n_levels=n_levels,
+            )
+        elif backbone == "mamba":
+            self.mixer = PrenormResidual(
+                MambaMixer(d_model, **(mamba_kwargs or {})),
+                d_model=d_model,
+                p_dropout=p_dropout,
+                norm_type=norm_type,
+                n_levels=n_levels,
+                skip_from_normed=mamba_legacy_residual,
+            )
+        else:
+            raise NotImplementedError(backbone)
         self.ffn = PrenormResidual(
             nn.Sequential(
                 nn.Linear(d_model, d_model * 4),
@@ -235,9 +280,9 @@ class Block(nn.Sequential):
         """
         poor_in_vram = True
         if x.requires_grad and poor_in_vram:
-            x = checkpoint(self.mamba, x, m, l)
+            x = checkpoint(self.mixer, x, m, l)
         else:
-            x = self.mamba(x, m, l)
+            x = self.mixer(x, m, l)
         x = self.ffn(x, m, l)
         return x
 
@@ -325,9 +370,13 @@ class Base(nn.Module):
         n_heads: int = 8,
         n_layers: int = 12,
         p_dropout: float = 0.1,
+        backbone: Literal["transformer", "mamba"] = "transformer",
+        mamba_kwargs: dict | None = None,
+        mamba_legacy_residual: bool = True,
     ):
         super().__init__()
         self.n_tokens = n_tokens
+        self.backbone = backbone
 
         casual = self.casual
 
@@ -353,6 +402,9 @@ class Base(nn.Module):
                 casual=casual,
                 norm_type=self.norm_type,
                 n_levels=self.n_resp_levels,
+                backbone=backbone,
+                mamba_kwargs=mamba_kwargs,
+                mamba_legacy_residual=mamba_legacy_residual,
             )
             for _ in range(n_layers)
         ]

@@ -1,27 +1,20 @@
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
-from omegaconf import OmegaConf
+
 import diskcache
 
-from vall_e.utils import Config as ConfigBase
-
-config_data = OmegaConf.load("config/your_data/ar.yml")
+from .utils import Config as ConfigBase
 
 
 @dataclass(frozen=True)
 class Config(ConfigBase):
     data_root: Path = Path("data")
-    data_dirs: list[Path] = field(default_factory=lambda: [Path(p) for p in config_data.data_dirs])
+    data_dirs: list[Path] = field(default_factory=lambda: [])
 
     @property
     def sample_rate(self):
         return 24_000
-    
-    @property
-    def log_dir(self):
-        model_type = "ar" if self.model.startswith("ar") else "nar"
-        return Path("checkpoints") / model_type
 
     p_additional_prompt: float = 0.8
     max_prompts: int = 3
@@ -45,6 +38,19 @@ class Config(ConfigBase):
     save_ckpt_every: int = 2_000
 
     model: str = "ar-quarter"
+
+    # Sequence mixer used inside every block: "transformer" (baseline,
+    # self-attention) or "mamba" (selective state-space model).
+    backbone: str = "transformer"
+    mamba_d_state: int = 16
+    mamba_d_conv: int = 4
+    mamba_expand: int = 1
+    # Keep the residual wiring the reported Mamba runs were trained with
+    # (see PrenormResidual.skip_from_normed). Set False for a standard pre-norm skip.
+    mamba_legacy_residual: bool = True
+
+    use_wandb: bool = False
+    wandb_project: str = "vall-e-mamba"
     spkr_name_getter: str = "lambda p: p.parts[-2]"
 
     min_phones: int = 10
@@ -87,7 +93,7 @@ class Config(ConfigBase):
             },
             "gradient_clipping": self.gradient_clipping,
             "fp16": self.fp16_cfg,
-            "single_process": True
+            "single_process": True,
         }
 
     @property
@@ -99,10 +105,9 @@ class Config(ConfigBase):
         if self.cache_dataloader:
             return diskcache.Cache(self.cache_dir).memoize
         return lambda: lambda x: x
-    
+
 
 cfg = Config.from_cli()
-
 
 if __name__ == "__main__":
     print(cfg)

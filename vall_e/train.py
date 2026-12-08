@@ -3,45 +3,50 @@ import logging
 from collections import defaultdict
 
 import torch
-from tqdm import tqdm
-
-from deepspeed.__init__ import DeepSpeedConfig
+from deepspeed import DeepSpeedConfig
+from deepspeed import comm as dist
 from deepspeed.accelerator import get_accelerator
 from deepspeed.runtime import zero
+from tqdm import tqdm
 
 from .config import cfg
 from .data import create_train_val_dataloader
 from .emb import qnt
 from .utils import setup_logging, to_device, trainer
+from .utils.distributed import fix_unset_envs
 from .vall_e import get_model
 
-import wandb
-import random
-
-<<<<<<< HEAD
-
-=======
->>>>>>> 9a0a834... feat: train_nar added
 _logger = logging.getLogger(__name__)
 
-dist = None
-
-# Disable zero.Init context if it's currently enabled
+# Disable the zero.Init context if it is currently enabled (recent DeepSpeed).
 zero.partition_parameters.shutdown_init_context()
+
+
+def _wandb():
+    """Return the wandb module if logging is enabled, else None."""
+    if not cfg.use_wandb:
+        return None
+    import wandb
+
+    return wandb
+
 
 def load_engines():
     model = get_model(cfg.model)
-    
-    global dist
-    from deepspeed import comm as dist
-    dist_backend = get_accelerator().communication_backend_name()
-    dist.init_distributed(dist_backend=dist_backend)
+
+    # Recent DeepSpeed versions need the distributed backend initialised and
+    # an explicit config object before the engine is built.
+    fix_unset_envs()  # single-process defaults for RANK / WORLD_SIZE / MASTER_*
+    dist.init_distributed(
+        dist_backend=get_accelerator().communication_backend_name(),
+        auto_mpi_discovery=False,
+    )
 
     engines = dict(
         model=trainer.Engine(
             model=model,
             config=cfg.ds_cfg,
-            config_class=DeepSpeedConfig(config=cfg.ds_cfg)
+            config_class=DeepSpeedConfig(config=cfg.ds_cfg),
         ),
     )
 
@@ -49,16 +54,21 @@ def load_engines():
 
 
 def main():
-    # Initialize wandb
-    wandb.init(project="VALL-E__Mamba", config=cfg, resume="allow", name="Training_VALL-E_Mamba")
     setup_logging(cfg.log_dir)
+
+    if wandb := _wandb():
+        wandb.init(
+            project=cfg.wandb_project,
+            name=f"{cfg.model}-{cfg.backbone}",
+            config=json.loads(cfg.dumps()),
+            resume="allow",
+        )
 
     train_dl, subtrain_dl, val_dl = create_train_val_dataloader()
 
     def train_feeder(engines, batch, name):
         model = engines["model"]
-        
-        
+
         if cfg.model.startswith("ar"):
             _ = model(
                 text_list=batch["text"],
@@ -81,9 +91,9 @@ def main():
         stats = {}
         stats |= {k: v.item() for k, v in losses.items()}
         stats |= engines.gather_attribute("scalar")
-        
-        # Log stats to wandb
-        wandb.log(stats)
+
+        if wandb := _wandb():
+            wandb.log({f"train/{k}": v for k, v in stats.items()})
 
         return loss, stats
 
@@ -133,16 +143,15 @@ def main():
         stats = {k: sum(v) / len(v) for k, v in stats.items()}
         stats["global_step"] = engines.global_step
         stats["name"] = name
-        
-        # Log eval stats to wandb
-        wandb.log(stats)
-        
+
+        if wandb := _wandb():
+            wandb.log(
+                {f"{name}/{k}": v for k, v in stats.items() if k != "name"},
+                step=None,
+            )
         _logger.info(f"Eval: {stats}.")
 
         _logger.info(f"{json.dumps(stats)}.")
-        
-        # Save evaluation results to wandb
-        wandb.save(str(log_dir / "*.wav"))
 
     def eval_fn(engines):
         run_eval(engines, "subtrain", subtrain_dl)

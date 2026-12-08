@@ -1,6 +1,8 @@
 data_dirs: [data/LibriTTS/]
 spkr_name_getter: "lambda p: p.parts[-3]"
 
-model: nar-quarter
+backbone: transformer
+model: ar-quarter
 batch_size: 48
 eval_batch_size: 48
+eval_every: 10_000

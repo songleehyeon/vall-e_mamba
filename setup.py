@@ -31,12 +31,17 @@ setup(
     name="vall-e",
     python_requires=">=3.10.0",
     version=write_version("0.0.1"),
-    description="An unofficial toy implementation of the audio LM VALL-E",
+    description="VALL-E with interchangeable Transformer / Mamba backbones (based on enhuiz/vall-e)",
     author="enhuiz",
     author_email="niuzhe.nz@outlook.com",
     long_description=long_description,
     long_description_content_type="text/markdown",
     packages=find_packages(),
+    extras_require={
+        "mamba": ["mamba-ssm>=2.2.0"],
+        "wandb": ["wandb"],
+        "test": ["pytest"],
+    },
     install_requires=[
         "coloredlogs>=15.0.1",
         "deepspeed>=0.7.7",
